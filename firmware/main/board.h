@@ -18,4 +18,5 @@ int settings_brightness(void);
 void debug_line(char *line);              /* a command line from the BLE debug link (queued for the debug task) */
 bool ble_debug_on(void);
 void ble_debug_send(const char *s, int n); /* to the BLE debug page */
+void ble_buddy_cmd(const char *a, const char *b); /* SPIKE: bd once|deny|adv 0/1|info */
  /* the USB debug link: status out, commands in (tools/pipdebug.py) */

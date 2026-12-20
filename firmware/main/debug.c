@@ -254,6 +254,7 @@ static void command(char *line)
     if (!strcmp(c, "names")) { names(); return; }
     if (!strcmp(c, "tune")) { tune(); return; }
     if (!strcmp(c, "config")) { config(); return; }
+    if (!strcmp(c, "bd")) { ble_buddy_cmd(n > 1 ? arg[1] : "info", n > 2 ? arg[2] : NULL); return; } /* SPIKE: Hardware Buddy */
     if (!strcmp(c, "pm")) { esp_pm_dump_locks(stdout); return; } /* who keeps the chip awake */
     if (!strcmp(c, "bat")) { if (n > 1 && !strcmp(arg[1], "clear")) batlog_clear(); batlog_dump(put); return; }
     ui_lock();

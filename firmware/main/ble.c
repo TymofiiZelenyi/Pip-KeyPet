@@ -19,6 +19,8 @@
 #include "nvs.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
+#include "cJSON.h"
+#include <stdlib.h>
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "phone.h"
@@ -503,6 +505,9 @@ static int hid_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
 static int dbg_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
 static ble_uuid128_t DBG, DBG_RX, DBG_TX;
 static uint16_t dbg_tx;
+static int nus_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
+static ble_uuid128_t NUS, NUS_RX, NUS_TX;
+static uint16_t nus_tx;
 
 #define HOST_INPUT(id, handle) /* an input report of the computer's service, with its reference (id, input) */             \
     {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_access, .arg = HOST_REPORT(id), .val_handle = &handle,            \
@@ -544,6 +549,11 @@ static const struct ble_gatt_svc_def services[] = {
          {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
          {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
          {0}}},
+    /* SPIKE, last of all: Hardware Buddy (Nordic UART), no encryption flags on purpose */
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &NUS.u,
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {.uuid = &NUS_RX.u, .access_cb = nus_access, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP},
+         {.uuid = &NUS_TX.u, .access_cb = nus_access, .val_handle = &nus_tx, .flags = BLE_GATT_CHR_F_NOTIFY}, {0}}},
     {0},
 };
 
@@ -782,6 +792,124 @@ void ble_debug_send(const char *s, int n) /* notifications as big as the link al
     }
 }
 
+/* ---------- SPIKE: Hardware Buddy (Claude desktop app, Nordic UART, one JSON object per line) ----------
+   Only logs what the app sends and answers the acks; never decides anything by itself (USB "bd once|deny"). */
+static uint16_t buddy_conn = BLE_HS_CONN_HANDLE_NONE;
+static char buddy_prompt[96]; /* the id of the last prompt seen, "" when none */
+static bool buddy_adv_uuid;   /* bd adv 1: the NUS UUID in the scan response instead of ANCS solicitation */
+static uint32_t buddy_lines;
+
+static void buddy_send(const char *s)
+{
+    uint16_t c = buddy_conn;
+    if (c == BLE_HS_CONN_HANDLE_NONE) { ESP_LOGW(TAG, "buddy: no link for %s", s); return; }
+    int n = (int)strlen(s), mtu = ble_att_mtu(c) - 3;
+    if (mtu < 20) mtu = 20;
+    ESP_LOGI(TAG, "buddy >> %s", s);
+    for (int at = 0; at < n;) {
+        int k = n - at < mtu ? n - at : mtu;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(s + at, (uint16_t)k);
+        int rc = om ? ble_gatts_notify_custom(c, nus_tx, om) : BLE_HS_ENOMEM;
+        if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        if (rc) { ESP_LOGW(TAG, "buddy: notify failed %d", rc); return; }
+        at += k;
+    }
+}
+
+static bool buddy_encrypted(void)
+{
+    struct ble_gap_conn_desc d;
+    return buddy_conn != BLE_HS_CONN_HANDLE_NONE && !ble_gap_conn_find(buddy_conn, &d) && d.sec_state.encrypted;
+}
+
+static void buddy_line(char *line, int len)
+{
+    buddy_lines++;
+    for (int at = 0; at < len; at += 200) ESP_LOGI(TAG, "buddy << [%d/%d] %.*s", at, len, len - at < 200 ? len - at : 200, line + at);
+    cJSON *j = cJSON_Parse(line);
+    if (!j) { ESP_LOGW(TAG, "buddy: not JSON"); return; }
+    const cJSON *cmd = cJSON_GetObjectItem(j, "cmd"), *pr = cJSON_GetObjectItem(j, "prompt"), *evt = cJSON_GetObjectItem(j, "evt");
+    char out[320];
+    if (cJSON_IsString(cmd)) {
+        const char *c = cmd->valuestring;
+        if (!strcmp(c, "status")) {
+            struct ble_gap_conn_desc d;
+            bool sec = buddy_encrypted();
+            snprintf(out, sizeof out,
+                     "{\"ack\":\"status\",\"ok\":true,\"data\":{\"name\":\"Claude-Pip\",\"sec\":%s,\"sys\":{\"up\":%lld,\"heap\":%u}}}\n",
+                     sec ? "true" : "false", (long long)(esp_timer_get_time() / 1000000), (unsigned)esp_get_free_heap_size());
+            buddy_send(out);
+            if (!ble_gap_conn_find(buddy_conn, &d))
+                ESP_LOGI(TAG, "buddy: conn %d enc=%d bonded=%d mtu=%d lines=%lu", buddy_conn, d.sec_state.encrypted, d.sec_state.bonded,
+                         ble_att_mtu(buddy_conn), (unsigned long)buddy_lines);
+        } else if (!strcmp(c, "name") || !strcmp(c, "owner") || !strcmp(c, "unpair")) {
+            /* unpair: acked but no bonds are erased in the spike (the iPhone's bond lives in the same store) */
+            snprintf(out, sizeof out, "{\"ack\":\"%s\",\"ok\":true,\"n\":0}\n", c);
+            buddy_send(out);
+        } else ESP_LOGI(TAG, "buddy: cmd %s left without an ack", c);
+    }
+    if (cJSON_IsObject(pr)) {
+        const cJSON *id = cJSON_GetObjectItem(pr, "id"), *tool = cJSON_GetObjectItem(pr, "tool"), *hint = cJSON_GetObjectItem(pr, "hint");
+        if (cJSON_IsString(id) && strcmp(buddy_prompt, id->valuestring)) {
+            snprintf(buddy_prompt, sizeof buddy_prompt, "%s", id->valuestring);
+            ESP_LOGW(TAG, "buddy: PROMPT id=%s tool=%s hint=%s  (USB: bd once | bd deny)", buddy_prompt,
+                     cJSON_IsString(tool) ? tool->valuestring : "?", cJSON_IsString(hint) ? hint->valuestring : "?");
+        }
+    } else if (!cJSON_IsString(cmd) && !cJSON_IsString(evt) && cJSON_GetObjectItem(j, "total") && buddy_prompt[0]) {
+        ESP_LOGI(TAG, "buddy: prompt %s is gone", buddy_prompt);
+        buddy_prompt[0] = 0;
+    }
+    cJSON_Delete(j);
+}
+
+static int nus_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
+    if (buddy_conn != conn) {
+        struct ble_gap_conn_desc d;
+        bool ok = !ble_gap_conn_find(conn, &d);
+        ESP_LOGI(TAG, "buddy: link on conn %d (phone %d, computer %d, debug %d, pending %d/%d) enc=%d mtu=%d", conn, b.conn, host_conn,
+                 dbg_conn, pending, pending2, ok && d.sec_state.encrypted, ble_att_mtu(conn));
+        buddy_conn = conn;
+    }
+    static char *line;
+    static int len;
+    enum { MAX = 4608 };
+    if (!line && !(line = malloc(MAX))) return BLE_ATT_ERR_INSUFFICIENT_RES; /* >= 2 KB: PSRAM */
+    uint16_t n = OS_MBUF_PKTLEN(ctxt->om);
+    static uint16_t biggest;
+    if (n > biggest) { biggest = n; ESP_LOGI(TAG, "buddy: biggest write so far %u bytes (mtu %d)", n, ble_att_mtu(conn)); }
+    uint8_t d[256];
+    for (uint16_t off = 0; off < n;) {
+        uint16_t k = n - off < sizeof d ? n - off : sizeof d;
+        os_mbuf_copydata(ctxt->om, off, k, d);
+        for (int i = 0; i < k; i++) {
+            if (d[i] == '\n') line[len] = 0, buddy_line(line, len), len = 0;
+            else if (len < MAX - 1) line[len++] = (char)d[i];
+        }
+        off += k;
+    }
+    return 0;
+}
+
+void ble_buddy_cmd(const char *a, const char *b2) /* USB: "bd once", "bd deny", "bd adv 0|1", "bd raw {json}" */
+{
+    char out[200];
+    if (!strcmp(a, "once") || !strcmp(a, "deny")) {
+        if (!buddy_prompt[0]) { ESP_LOGW(TAG, "buddy: no prompt to answer"); return; }
+        snprintf(out, sizeof out, "{\"cmd\":\"permission\",\"id\":\"%s\",\"decision\":\"%s\"}\n", buddy_prompt, a);
+        buddy_send(out);
+    } else if (!strcmp(a, "adv")) {
+        buddy_adv_uuid = b2 && atoi(b2);
+        ble_gap_adv_stop();
+        advertise();
+        ESP_LOGI(TAG, "buddy: scan response now has %s", buddy_adv_uuid ? "the NUS UUID" : "the ANCS solicitation");
+    } else if (!strcmp(a, "gap")) {
+        ble_svc_gap_device_name_set(b2 && atoi(b2) ? "Claude-Pip" : "Pip");
+        ESP_LOGI(TAG, "buddy: GAP name now %s", ble_svc_gap_device_name());
+    } else ESP_LOGI(TAG, "buddy: conn %d prompt '%s' lines %lu", buddy_conn, buddy_prompt, (unsigned long)buddy_lines);
+}
+
 /* ---------- GAP ---------- */
 static int gap_event(struct ble_gap_event *e, void *arg)
 {
@@ -801,6 +929,7 @@ static int gap_event(struct ble_gap_event *e, void *arg)
         advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        if (e->disconnect.conn.conn_handle == buddy_conn) { ESP_LOGI(TAG, "buddy: link gone (%d)", e->disconnect.reason); buddy_conn = BLE_HS_CONN_HANDLE_NONE; }
         if (e->disconnect.conn.conn_handle == dbg_conn) {
             dbg_conn = BLE_HS_CONN_HANDLE_NONE;
             ESP_LOGI(TAG, "debug page left");
@@ -937,9 +1066,10 @@ static void advertise(void)
     static const uint8_t adv[] = {2, 0x01, 0x06,          /* flags: general discoverable, LE only */
                                   3, 0x03, 0x12, 0x18,    /* services: HID */
                                   3, 0x19, 0xC1, 0x03,    /* appearance: keyboard */
-                                  4, 0x09, 'P', 'i', 'p'}; /* name */
+                                  11, 0x09, 'C', 'l', 'a', 'u', 'd', 'e', '-', 'P', 'i', 'p'}; /* name (SPIKE: Claude-Pip; GAP name stays Pip) */
     uint8_t rsp[18] = {17, 0x15};
     memcpy(rsp + 2, ANCS.value, 16);
+    if (buddy_adv_uuid) rsp[1] = 0x07, memcpy(rsp + 2, NUS.value, 16); /* complete list of 128-bit services: NUS */
     ble_gap_adv_set_data(adv, sizeof adv);
     ble_gap_adv_rsp_set_data(rsp, sizeof rsp);
     if (ble_gap_adv_active()) return;
@@ -950,7 +1080,7 @@ static void advertise(void)
 
 /* Bump when the services table changes: phones and computers bonded to the old one are told once (Service Changed, on
    their next connection) to look at our services again instead of trusting the handles they cached. */
-#define GATT_LAYOUT 2 /* 2: the computer's service gained the keyboard and media reports */
+#define GATT_LAYOUT 3 /* 3 (SPIKE): Nordic UART for Hardware Buddy;  2: the computer's service gained the keyboard and media reports */
 
 static void gatt_layout_check(void)
 {
@@ -992,6 +1122,9 @@ void ble_start(void)
     uuid(&DBG, "50495044-4247-4B45-5950-455400000001");
     uuid(&DBG_RX, "50495044-4247-4B45-5950-455400000002");
     uuid(&DBG_TX, "50495044-4247-4B45-5950-455400000003");
+    uuid(&NUS, "6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+    uuid(&NUS_RX, "6E400002-B5A3-F393-E0A9-E50E24DCCA9E");
+    uuid(&NUS_TX, "6E400003-B5A3-F393-E0A9-E50E24DCCA9E");
     if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "NimBLE did not start"); return; }
     ble_npl_callout_init(&again, nimble_port_get_dflt_eventq(), look_again, NULL);
     ble_npl_callout_init(&claim, nimble_port_get_dflt_eventq(), claim_phone, NULL);
