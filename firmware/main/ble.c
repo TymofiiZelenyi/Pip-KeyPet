@@ -1066,7 +1066,7 @@ static void advertise(void)
     static const uint8_t adv[] = {2, 0x01, 0x06,          /* flags: general discoverable, LE only */
                                   3, 0x03, 0x12, 0x18,    /* services: HID */
                                   3, 0x19, 0xC1, 0x03,    /* appearance: keyboard */
-                                  11, 0x09, 'C', 'l', 'a', 'u', 'd', 'e', '-', 'P', 'i', 'p'}; /* name (SPIKE: Claude-Pip; GAP name stays Pip) */
+                                  11, 0x09, 'C', 'l', 'a', 'u', 'd', 'e', '-', 'P', 'i', 'p'}; /* name: Claude-Pip, as GAP */
     uint8_t rsp[18] = {17, 0x15};
     memcpy(rsp + 2, ANCS.value, 16);
     if (buddy_adv_uuid) rsp[1] = 0x07, memcpy(rsp + 2, NUS.value, 16); /* complete list of 128-bit services: NUS */
@@ -1101,7 +1101,7 @@ static void on_sync(void)
     ble_hs_id_infer_auto(0, &b.own_addr);
     gatt_layout_check();
     advertise();
-    ESP_LOGI(TAG, "advertising as Pip");
+    ESP_LOGI(TAG, "advertising as Claude-Pip");
 }
 
 static void host_task(void *arg)
@@ -1138,7 +1138,7 @@ void ble_start(void)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("Pip");
+    ble_svc_gap_device_name_set("Claude-Pip"); /* the owner wants this name everywhere (Hardware Buddy needs "Claude...") */
     ble_svc_gap_device_appearance_set(0x03C1); /* keyboard */
     if (ble_gatts_count_cfg(services) || ble_gatts_add_svcs(services)) ESP_LOGE(TAG, "HID services did not register");
     ble_store_config_init(); /* bonds in NVS: pair once */
