@@ -19,6 +19,10 @@
 #include "nvs.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
+#include "cJSON.h"
+#include "claude.h"
+#include "esp_app_desc.h"
+#include <stdlib.h>
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "phone.h"
@@ -503,6 +507,10 @@ static int hid_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
 static int dbg_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
 static ble_uuid128_t DBG, DBG_RX, DBG_TX;
 static uint16_t dbg_tx;
+static int claude_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
+static ble_uuid128_t NUS, NUS_RX, NUS_TX, CLD, CLD_RX, CLD_TX;
+static uint16_t nus_tx, cld_tx;
+#define CLAUDE_WRITE (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC) /* bonded peers only */
 
 #define HOST_INPUT(id, handle) /* an input report of the computer's service, with its reference (id, input) */             \
     {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_access, .arg = HOST_REPORT(id), .val_handle = &handle,            \
@@ -544,6 +552,15 @@ static const struct ble_gatt_svc_def services[] = {
          {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
          {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
          {0}}},
+    /* after them: Claude Code. Hardware Buddy (Nordic UART, the Claude desktop app), then the permission bridge */
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &NUS.u,
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {.uuid = &NUS_RX.u, .access_cb = claude_access, .arg = (void *)1, .flags = CLAUDE_WRITE},
+         {.uuid = &NUS_TX.u, .access_cb = claude_access, .arg = (void *)1, .val_handle = &nus_tx, .flags = BLE_GATT_CHR_F_NOTIFY}, {0}}},
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &CLD.u,
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {.uuid = &CLD_RX.u, .access_cb = claude_access, .arg = (void *)2, .flags = CLAUDE_WRITE},
+         {.uuid = &CLD_TX.u, .access_cb = claude_access, .arg = (void *)2, .val_handle = &cld_tx, .flags = BLE_GATT_CHR_F_NOTIFY}, {0}}},
     {0},
 };
 
@@ -782,6 +799,218 @@ void ble_debug_send(const char *s, int n) /* notifications as big as the link al
     }
 }
 
+/* ---------- Claude Code: Hardware Buddy (the Claude desktop app, Nordic UART, a JSON object per line) and the
+   permission bridge (bridge/ on the Mac: tab-separated text lines). Both write only over an encrypted link; ui/claude.c
+   decides what to show and nothing is answered without a press. ---------- */
+static uint16_t nus_conn = BLE_HS_CONN_HANDLE_NONE, cld_conn = BLE_HS_CONN_HANDLE_NONE;
+static char buddy_prompt[48]; /* the request Hardware Buddy shows now, "" if none */
+static struct ble_npl_callout buddy_quiet;
+#define CLAUDE_LINE_MAX 4608 /* a turn event is up to 4 KB */
+
+static void notify_line(uint16_t c, uint16_t handle, const char *s) /* split at the MTU; waits when the buffers are full */
+{
+    if (c == BLE_HS_CONN_HANDLE_NONE) return;
+    int n = (int)strlen(s), mtu = ble_att_mtu(c) - 3;
+    if (mtu < 20) mtu = 20;
+    for (int at = 0, tries = 0; at < n;) {
+        int k = n - at < mtu ? n - at : mtu;
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(s + at, (uint16_t)k);
+        int rc = om ? ble_gatts_notify_custom(c, handle, om) : BLE_HS_ENOMEM;
+        if ((rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) && ++tries < 200) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        if (rc) return;
+        at += k, tries = 0;
+    }
+}
+
+static bool encrypted(uint16_t c)
+{
+    struct ble_gap_conn_desc d;
+    return c != BLE_HS_CONN_HANDLE_NONE && !ble_gap_conn_find(c, &d) && d.sec_state.encrypted;
+}
+
+static void buddy_gone(struct ble_npl_event *ev) /* no heartbeat for 30 s: the app went away */
+{
+    (void)ev;
+    ui_lock();
+    claude_link(false);
+    if (buddy_prompt[0]) claude_cancel(CLAUDE_SRC_BUDDY, buddy_prompt), buddy_prompt[0] = 0;
+    ui_unlock();
+}
+
+static void buddy_reply(const char *json) { char t[400]; snprintf(t, sizeof t, "%s\n", json); notify_line(nus_conn, nus_tx, t); }
+
+static void buddy_line(const char *line)
+{
+    cJSON *j = cJSON_Parse(line);
+    if (!j) return;
+    const cJSON *cmd = cJSON_GetObjectItem(j, "cmd"), *evt = cJSON_GetObjectItem(j, "evt");
+    char out[360];
+    if (cJSON_IsString(cmd)) {
+        const char *c = cmd->valuestring;
+        if (!strcmp(c, "status")) {
+            bool charging = false;
+            int pct = shell_battery_level(&charging);
+            int n = snprintf(out, sizeof out, "{\"ack\":\"status\",\"ok\":true,\"data\":{\"name\":\"Claude-Pip\",\"sec\":%s",
+                             encrypted(nus_conn) ? "true" : "false");
+            if (pct >= 0) n += snprintf(out + n, sizeof out - n, ",\"bat\":{\"pct\":%d,\"usb\":%s}", pct, charging ? "true" : "false");
+            snprintf(out + n, sizeof out - n, ",\"sys\":{\"up\":%lld,\"heap\":%u}}}", (long long)(esp_timer_get_time() / 1000000),
+                     (unsigned)esp_get_free_heap_size());
+            buddy_reply(out);
+        } else if (!strcmp(c, "name") || !strcmp(c, "owner") || !strcmp(c, "unpair")) {
+            /* unpair is acked but erases nothing: the iPhone's and the Mac's bonds live in the same store
+               (forget Pip in the Mac's Bluetooth settings instead) */
+            snprintf(out, sizeof out, "{\"ack\":\"%s\",\"ok\":true,\"n\":0}", c);
+            buddy_reply(out);
+        } /* char_begin and the rest: no ack, so the folder push fails politely */
+    } else if (cJSON_IsString(evt) && !strcmp(evt->valuestring, "turn")) {
+        const cJSON *role = cJSON_GetObjectItem(j, "role"), *content = cJSON_GetObjectItem(j, "content");
+        if (cJSON_IsString(role) && !strcmp(role->valuestring, "assistant") && cJSON_IsArray(content)) {
+            char *text = malloc(CLAUDE_LINE_MAX); /* PSRAM */
+            int n = 0;
+            if (text) {
+                text[0] = 0;
+                const cJSON *blk;
+                cJSON_ArrayForEach(blk, content) {
+                    const cJSON *type = cJSON_GetObjectItem(blk, "type"), *t = cJSON_GetObjectItem(blk, "text");
+                    if (cJSON_IsString(type) && !strcmp(type->valuestring, "text") && cJSON_IsString(t) && n < CLAUDE_LINE_MAX - 2)
+                        n += snprintf(text + n, CLAUDE_LINE_MAX - n, "%s%s", n ? "\n" : "", t->valuestring);
+                }
+                if (n > 0) ui_lock(), claude_text(text), ui_unlock();
+                free(text);
+            }
+        }
+    } else if (cJSON_GetObjectItem(j, "total")) { /* a heartbeat */
+        const cJSON *msg = cJSON_GetObjectItem(j, "msg"), *pr = cJSON_GetObjectItem(j, "prompt");
+        int total = cJSON_GetObjectItem(j, "total")->valueint;
+        const cJSON *r = cJSON_GetObjectItem(j, "running"), *w = cJSON_GetObjectItem(j, "waiting");
+        ble_npl_callout_reset(&buddy_quiet, ble_npl_time_ms_to_ticks32(30000));
+        ui_lock();
+        claude_link(true);
+        claude_snapshot(total, cJSON_IsNumber(r) ? r->valueint : 0, cJSON_IsNumber(w) ? w->valueint : 0,
+                        cJSON_IsString(msg) ? msg->valuestring : "");
+        const cJSON *id = cJSON_IsObject(pr) ? cJSON_GetObjectItem(pr, "id") : NULL;
+        if (cJSON_IsString(id)) {
+            if (strcmp(buddy_prompt, id->valuestring)) {
+                if (buddy_prompt[0]) claude_cancel(CLAUDE_SRC_BUDDY, buddy_prompt);
+                snprintf(buddy_prompt, sizeof buddy_prompt, "%s", id->valuestring);
+                const cJSON *tool = cJSON_GetObjectItem(pr, "tool"), *hint = cJSON_GetObjectItem(pr, "hint");
+                claude_ask(CLAUDE_SRC_BUDDY, buddy_prompt, "", cJSON_IsString(tool) ? tool->valuestring : "?",
+                           cJSON_IsString(hint) ? hint->valuestring : "");
+                ESP_LOGI(TAG, "claude: Hardware Buddy asks (%s)", cJSON_IsString(tool) ? tool->valuestring : "?");
+            }
+        } else if (buddy_prompt[0]) claude_cancel(CLAUDE_SRC_BUDDY, buddy_prompt), buddy_prompt[0] = 0;
+        ui_unlock();
+    }
+    cJSON_Delete(j);
+}
+
+/* the bridge's lines: fields split by tabs, "\\" "\t" "\n" escaped inside them */
+static int split_fields(char *s, char **f, int max)
+{
+    int n = 0;
+    f[n++] = s;
+    for (char *p = s; *p && n < max; p++)
+        if (*p == '\t') *p = 0, f[n++] = p + 1;
+    for (int i = 0; i < n; i++) { /* unescape in place */
+        char *r = f[i], *w = f[i];
+        for (; *r; r++) {
+            if (*r == '\\' && r[1]) r++, *w++ = *r == 't' ? '\t' : *r == 'n' ? '\n' : *r;
+            else *w++ = *r;
+        }
+        *w = 0;
+    }
+    return n;
+}
+
+static void cld_send(const char *s) { notify_line(cld_conn, cld_tx, s); }
+
+static void cld_line(char *line)
+{
+    char *f[6], out[96];
+    int n = split_fields(line, f, 6);
+    if (!strcmp(f[0], "hello")) {
+        snprintf(out, sizeof out, "@hello\t1\t%s\t%d\n", esp_app_get_description()->version, claude_mode_on());
+        cld_send(out);
+        ESP_LOGI(TAG, "claude: the bridge said hello (conn %d)", cld_conn);
+    } else if (!strcmp(f[0], "ping")) cld_send("@pong\n");
+    else if (!strcmp(f[0], "ask") && n >= 5) {
+        if (!claude_mode_on()) { cld_send("@mode\t0\n"); return; }
+        ui_lock();
+        claude_ask(CLAUDE_SRC_BRIDGE, f[1], f[2], f[3], f[4]);
+        ui_unlock();
+        ESP_LOGI(TAG, "claude: the bridge asks %s (%s)", f[1], f[3]);
+    } else if (!strcmp(f[0], "cancel") && n >= 2) ui_lock(), claude_cancel(CLAUDE_SRC_BRIDGE, f[1]), ui_unlock();
+}
+
+/* one access callback for both services: collect the bytes of a line, then hand it over */
+static int claude_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
+    bool buddy = arg == (void *)1;
+    if (buddy) nus_conn = conn;
+    else cld_conn = conn; /* the roles of the connection itself (the computer, the phone) do not change */
+    static char *lines[2];
+    static int lens[2];
+    int k = buddy ? 0 : 1;
+    if (!lines[k] && !(lines[k] = malloc(CLAUDE_LINE_MAX))) return BLE_ATT_ERR_INSUFFICIENT_RES; /* PSRAM */
+    char *line = lines[k];
+    uint16_t n = OS_MBUF_PKTLEN(ctxt->om);
+    uint8_t d[64];
+    for (uint16_t off = 0; off < n;) {
+        uint16_t m = n - off < sizeof d ? n - off : sizeof d;
+        os_mbuf_copydata(ctxt->om, off, m, d);
+        for (int i = 0; i < m; i++) {
+            if (d[i] == '\n') {
+                line[lens[k]] = 0;
+                if (buddy) buddy_line(line);
+                else cld_line(line);
+                lens[k] = 0;
+            } else if (lens[k] < CLAUDE_LINE_MAX - 1) line[lens[k]++] = (char)d[i];
+        }
+        off += m;
+    }
+    return 0;
+}
+
+/* UI -> host (the LVGL task, under its lock) */
+static void claude_answered(int src, const char *id, bool allow)
+{
+    char out[160];
+    if (src == CLAUDE_SRC_BUDDY) {
+        snprintf(out, sizeof out, "{\"cmd\":\"permission\",\"id\":\"%s\",\"decision\":\"%s\"}", id, allow ? "once" : "deny");
+        buddy_reply(out);
+    } else {
+        snprintf(out, sizeof out, "@ans\t%s\t%s\n", id, allow ? "allow" : "deny");
+        cld_send(out);
+    }
+    ESP_LOGI(TAG, "claude: %s %s (%s)", allow ? "allowed" : "denied", id, src == CLAUDE_SRC_BUDDY ? "Hardware Buddy" : "bridge");
+}
+
+static void claude_seen(int src, const char *id)
+{
+    if (src != CLAUDE_SRC_BRIDGE) return;
+    char out[64];
+    snprintf(out, sizeof out, "@seen\t%s\n", id);
+    cld_send(out);
+}
+
+static void claude_moded(bool on)
+{
+    cld_send(on ? "@mode\t1\n" : "@mode\t0\n");
+    ble_gap_adv_stop(); /* the scan response changes: the Nordic UART service while the mode is on */
+    advertise();
+    ESP_LOGI(TAG, "claude: mode %s", on ? "on" : "off");
+}
+
+void ble_claude_inject(int which, const char *line) /* USB debug: "bd {json}", "cc ask\t..." as if they came over BLE */
+{
+    char *copy = strdup(line);
+    if (!copy) return;
+    if (which == 0) buddy_line(copy);
+    else cld_line(copy);
+    free(copy);
+}
+
 /* ---------- GAP ---------- */
 static int gap_event(struct ble_gap_event *e, void *arg)
 {
@@ -801,6 +1030,8 @@ static int gap_event(struct ble_gap_event *e, void *arg)
         advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        if (e->disconnect.conn.conn_handle == nus_conn) nus_conn = BLE_HS_CONN_HANDLE_NONE; /* not the whole role: the same */
+        if (e->disconnect.conn.conn_handle == cld_conn) cld_conn = BLE_HS_CONN_HANDLE_NONE; /* link may be the computer's too */
         if (e->disconnect.conn.conn_handle == dbg_conn) {
             dbg_conn = BLE_HS_CONN_HANDLE_NONE;
             ESP_LOGI(TAG, "debug page left");
@@ -937,9 +1168,10 @@ static void advertise(void)
     static const uint8_t adv[] = {2, 0x01, 0x06,          /* flags: general discoverable, LE only */
                                   3, 0x03, 0x12, 0x18,    /* services: HID */
                                   3, 0x19, 0xC1, 0x03,    /* appearance: keyboard */
-                                  4, 0x09, 'P', 'i', 'p'}; /* name */
+                                  11, 0x09, 'C', 'l', 'a', 'u', 'd', 'e', '-', 'P', 'i', 'p'}; /* name (Hardware Buddy lists "Claude...") */
     uint8_t rsp[18] = {17, 0x15};
     memcpy(rsp + 2, ANCS.value, 16);
+    if (claude_mode_on()) rsp[1] = 0x07, memcpy(rsp + 2, NUS.value, 16); /* Claude mode: the Nordic UART service, for the picker */
     ble_gap_adv_set_data(adv, sizeof adv);
     ble_gap_adv_rsp_set_data(rsp, sizeof rsp);
     if (ble_gap_adv_active()) return;
@@ -950,7 +1182,7 @@ static void advertise(void)
 
 /* Bump when the services table changes: phones and computers bonded to the old one are told once (Service Changed, on
    their next connection) to look at our services again instead of trusting the handles they cached. */
-#define GATT_LAYOUT 2 /* 2: the computer's service gained the keyboard and media reports */
+#define GATT_LAYOUT 4 /* 4: Claude Code (Hardware Buddy, the bridge; 3 was a test build);  2: the computer's service gained the keyboard and media reports */
 
 static void gatt_layout_check(void)
 {
@@ -971,7 +1203,7 @@ static void on_sync(void)
     ble_hs_id_infer_auto(0, &b.own_addr);
     gatt_layout_check();
     advertise();
-    ESP_LOGI(TAG, "advertising as Pip");
+    ESP_LOGI(TAG, "advertising as Claude-Pip");
 }
 
 static void host_task(void *arg)
@@ -992,9 +1224,16 @@ void ble_start(void)
     uuid(&DBG, "50495044-4247-4B45-5950-455400000001");
     uuid(&DBG_RX, "50495044-4247-4B45-5950-455400000002");
     uuid(&DBG_TX, "50495044-4247-4B45-5950-455400000003");
+    uuid(&NUS, "6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+    uuid(&NUS_RX, "6E400002-B5A3-F393-E0A9-E50E24DCCA9E");
+    uuid(&NUS_TX, "6E400003-B5A3-F393-E0A9-E50E24DCCA9E");
+    uuid(&CLD, "50495044-434C-4155-4445-000000000001");
+    uuid(&CLD_RX, "50495044-434C-4155-4445-000000000002");
+    uuid(&CLD_TX, "50495044-434C-4155-4445-000000000003");
     if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "NimBLE did not start"); return; }
     ble_npl_callout_init(&again, nimble_port_get_dflt_eventq(), look_again, NULL);
     ble_npl_callout_init(&claim, nimble_port_get_dflt_eventq(), claim_phone, NULL);
+    ble_npl_callout_init(&buddy_quiet, nimble_port_get_dflt_eventq(), buddy_gone, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_YESNO; /* numeric comparison: secure, and one button press */
@@ -1005,11 +1244,14 @@ void ble_start(void)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("Pip");
+    ble_svc_gap_device_name_set("Claude-Pip"); /* the owner's choice, and Hardware Buddy lists only "Claude..." */
     ble_svc_gap_device_appearance_set(0x03C1); /* keyboard */
     if (ble_gatts_count_cfg(services) || ble_gatts_add_svcs(services)) ESP_LOGE(TAG, "HID services did not register");
     ble_store_config_init(); /* bonds in NVS: pair once */
     phone_on_command(command);
+    claude_on_answer(claude_answered);
+    claude_on_seen(claude_seen);
+    claude_on_mode(claude_moded);
     phone_on_bt(bt_query, bt_act);
     phone_on_host(host_cmd);
     hosts_load(); /* the computers we know */

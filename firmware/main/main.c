@@ -1,6 +1,7 @@
 /* KeyPet firmware for the Waveshare ESP32-S3-Touch-AMOLED-1.75C.
    The UI (ui/) is the same code as the simulator; this file only wires the board to it. */
 #include "bsp/esp-bsp.h"
+#include "claude.h"
 #include "bsp/touch.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_co5300.h"
@@ -406,7 +407,7 @@ static void sensors_task(void *arg)
         pip_info_t in;
         pip_get_info(&in);
         panel_want = pip_display_level();
-        bool quiet = pip_eco_on() && !panel_want; /* saving energy: Bluetooth sleeps with the screen */
+        bool quiet = pip_eco_on() && !panel_want && !claude_mode_on(); /* saving energy: Bluetooth sleeps with the screen (not in Claude mode) */
         ui_unlock();
         boot_prev = boot;
         if (quiet != ble_off) ble_off = quiet, ble_quiet(quiet);

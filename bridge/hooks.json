@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 70,
+            "command": "curl -s -m 65 --data-binary @- http://127.0.0.1:8770/permission || true"
+          }
+        ]
+      }
+    ]
+  }
+}

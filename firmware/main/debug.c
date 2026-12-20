@@ -223,6 +223,18 @@ static void field(char *dst, size_t n, char **s) /* the next "|"-separated field
 
 static void command(char *line)
 {
+    /* Claude Code, as if over Bluetooth: bd {json} (Hardware Buddy), cc ask\t7\tproj\tBash\tls (the bridge; \t typed as is) */
+    if (!strncmp(line, "bd ", 3)) { ble_claude_inject(0, line + 3); return; }
+    if (!strncmp(line, "cc ", 3)) {
+        char *s = line + 3, *w = s;
+        for (char *r = s; *r; r++) { /* "\t" typed on the console -> a tab */
+            if (r[0] == '\\' && r[1] == 't') *w++ = '\t', r++;
+            else *w++ = *r;
+        }
+        *w = 0;
+        ble_claude_inject(1, s);
+        return;
+    }
     /* the profile, with spaces in it: name first|last|org, link i service|handle|url (an empty url clears it) */
     if (!strncmp(line, "name ", 5) || !strncmp(line, "link ", 5)) {
         char *s = line + 5;
@@ -304,7 +316,7 @@ static void debug_task(void *arg)
     ble_lines = xQueueCreateWithCaps(8, 160, MALLOC_CAP_SPIRAM); /* internal RAM is the scarce one */
     hist_load();
     if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) vTaskDelete(NULL);
-    static char line[200];
+    static char line[1100]; /* cc/bd lines carry up to ~1 KB */
     int len = 0;
     int64_t next_status = 0, next_hist = 0;
     for (;;) {
