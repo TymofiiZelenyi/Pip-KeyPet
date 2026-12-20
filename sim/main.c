@@ -23,7 +23,10 @@
                  g<gx>,<gy>,<gz> gyroscope, deg/s, device axes, held until changed
                  Z              "Обновление" on top: the panel is about to flash
                  E<0|1>         energy saving off/on
+                 I<x>           Claude: Iw works, Id done with a text, Ia a request from the bridge (id 7), Ib the same
+                                from Hardware Buddy (id b1), Ic the bridge cancels 7, Il0/Il1 link gone/back, Im0/Im1 mode
    .png saves the last frame. Prints pip's status at the end. --wav out.wav also records Pip's voice (16 kHz mono). */
+#include "claude.h"
 #include "fakephone.h"
 #include "mic.h"
 #include "lvgl.h"
@@ -97,6 +100,22 @@ static void to_rgb(void)
         }
 }
 
+static char claude_ans[64] = "-";
+static void claude_answered(int src, const char *id, bool allow) { snprintf(claude_ans, sizeof claude_ans, "%s/%s/%s", src ? "bridge" : "buddy", id, allow ? "allow" : "deny"); }
+static void claude_event(char what, int arg)
+{
+    claude_on_answer(claude_answered);
+    if (what == 'w') claude_snapshot(1, 1, 0, "working");
+    else if (what == 'd') claude_snapshot(1, 0, 0, "done (success), 1 turn"),
+        claude_text("Готово: поправил баннер и добавил проверки. Все тесты проходят, check.py зелёный. "
+                    "Дальше можно прошить плату и посмотреть на кадры в логе.");
+    else if (what == 'a') claude_ask(CLAUDE_SRC_BRIDGE, "7", "Pip-KeyPet", "Bash", "npm install && npm run build -- --watch");
+    else if (what == 'b') claude_ask(CLAUDE_SRC_BUDDY, "b1", "", "Bash", "npm install");
+    else if (what == 'c') claude_cancel(CLAUDE_SRC_BRIDGE, "7");
+    else if (what == 'l') claude_link(arg != 0);
+    else if (what == 'm') claude_mode(arg != 0);
+}
+
 static void run_event(const char *ev)
 {
     int x, y;
@@ -120,6 +139,7 @@ static void run_event(const char *ev)
     else if (ev[0] == 'P') shell_button(PIP_BTN_PWR);
     else if (ev[0] == 'Z') shell_updating();
     else if (ev[0] == 'E') pip_eco(atoi(ev + 1) != 0);
+    else if (ev[0] == 'I') claude_event(ev[1], atoi(ev + 2));
     else if (ev[0] == 'Y') shell_set_menu_style((shell_menu_style() + 1) % 3);
     else if (ev[0] == 'H') shell_set_theme(atoi(ev + 1));
     else if (ev[0] == 'L' || ev[0] == 'N' || ev[0] == 'C' || ev[0] == 'M') fake_phone(ev[0], atoi(ev + 1)); /* the fake iPhone */
@@ -241,9 +261,9 @@ int main(int argc, char **argv)
            in.fun, in.love, in.walk, in.day_mood);
     pet_why_t why;
     int base = pet_mood_why(pip_pet(), 0, &why);
-    printf("status: mood=%s reaction=%s steps=%d face_down=%d asleep=%d auto=%d screen=%s theme=%d phone=%s shots=%d base=%s why=%d.%d display=%d eco=%d mic=%d %s\n",
+    printf("status: mood=%s reaction=%s steps=%d face_down=%d asleep=%d auto=%d screen=%s theme=%d phone=%s shots=%d base=%s why=%d.%d display=%d eco=%d mic=%d %s claude_mode=%d asks=%d ans=%s\n",
            in.mood, in.reaction, in.steps, in.face_down, in.asleep, in.auto_mood, shell_where(), theme_index(),
            *fake_phone_last() ? fake_phone_last() : "-", fake_phone_shots(), pip_mood_name(base), why.kind, why.which, pip_display_on(), pip_eco_on(), pip_mic_wanted(),
-           fake_host_report());
+           fake_host_report(), claude_mode_on(), claude_asks(), claude_ans);
     return pclose(ff) ? 1 : 0;
 }
