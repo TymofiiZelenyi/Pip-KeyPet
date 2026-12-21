@@ -1,6 +1,7 @@
 /* The menu's apps. Each one builds its screen in open() and cleans its timers in close().
    Colours, fonts, the clock face and the meters come from the current theme (theme.h). */
 #include "doodle.h"
+#include "claude.h"
 #include "maze.h"
 #include "mic.h"
 #include "phone.h"
@@ -2295,6 +2296,8 @@ const app_t apps[] = {
     {.id = "remote", .name = "Пульт", .icon = ICON_REMOTE, .color = 0x5E5CE6, .open = phone_remote_open, .close = phone_remote_close,
      .button = phone_remote_button,
      .button_up = phone_remote_button_up, .imu = phone_remote_imu, .gyro = phone_remote_gyro, .awake = true},
+    {.id = "claude", .name = "Claude", .icon = ICON_BELL, .color = 0xD97757, .open = claude_app_open, .close = claude_app_close,
+     .button = claude_app_button, .vertical = true},
     /* the games, listed by "games" and not in the menu */
     {.id = "ball", .name = "Шарик", .icon = ICON_GAME, .color = 0xDB34F2, .open = game_open, .close = game_close, .imu = game_imu,
      .button = game_button, .group = "games"},

@@ -260,7 +260,31 @@ _, st = run("0.1:H1 " + flick0 + " 1.2:d233,300 1.25:m233,260 1.3:m233,244 1.6:u
 ok &= check("list menu: drag up a row, hold, let go, tap the middle -> care", st["screen"] == "care", st)
 _, st = run("0.1:H3 0.2:P 0.5:d233,330 0.53:m233,280 0.56:m233,230 0.59:m233,180 0.6:u 2.2:P", 2.6)
 ok &= check("list menu: a flick coasts several rows and lands on one", st["screen"] not in ("menu", "clock", "care", "qr"), st)
-app_ids = ["bt", "clock", "care", "qr", "noise", "badge", "games", "xo", "eight", "coin", "dice", "maze", "timer", "stopwatch", "torch", "ball", "style", "notify", "music", "camera", "remote"]
+app_ids = ["bt", "clock", "care", "qr", "noise", "badge", "games", "xo", "eight", "coin", "dice", "maze", "timer", "stopwatch", "torch", "ball", "style", "notify", "music", "camera", "remote", "claude"]
+# Claude Code: the reactions, the banner, the request answered with the side buttons, nothing outside the mode
+_, st = run("0.1:H1 0.2:Im1 0.3:Iw 0.6:Id", 1.2)
+ok &= check("claude: a turn finishes -> happy and the banner", st["reaction"] == "claude-done" and st["screen"] == "cbanner", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Iw 0.6:Id 0.9:P", 1.4)
+ok &= check("claude: banner + top button -> the app with the answer", st["screen"] == "claude", st)
+_, st = run("0.1:H1 0.3:Iw 0.6:Id 0.7:Ia", 1.2)
+ok &= check("claude: mode off -> no banner, no request, no reaction", st["screen"] == "pip" and st["asks"] == "0" and not st["reaction"].startswith("claude"), st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Ia", 0.8)
+ok &= check("claude: a request -> the ask overlay, surprised", st["screen"] == "ask" and st["reaction"] == "claude-asks", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Ia 1.6:P", 2.0)
+ok &= check("claude: request + top button -> allow goes back", st["ans"] == "bridge/7/allow" and st["screen"] == "pip", st)
+_, st = run("0.1:H3 0.2:Im1 0.3:Ia 1.6:B", 2.0)
+ok &= check("claude: request + bottom button -> deny goes back", st["ans"] == "bridge/7/deny", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Ia 0.5:P", 0.9)
+ok &= check("claude: a press in the first second answers nothing", st["ans"] == "-" and st["screen"] == "ask", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Ia 0.8:Ic", 1.2)
+ok &= check("claude: request + cancel -> the overlay is gone, no answer", st["screen"] == "pip" and st["asks"] == "0" and st["ans"] == "-", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:Ia 0.4:Ib", 0.8)
+ok &= check("claude: the same request from the bridge and Hardware Buddy -> one on screen", st["asks"] == "1", st)
+_, st = run("0.1:H1 0.2:oclaude 0.4:P", 0.8)
+ok &= check("claude app: opening turns the mode on, top button turns it off", st["claude_mode"] == "0" and st["screen"] == "claude", st)
+_, st = run("0.1:H1 0.2:Im1 0.3:a0,0,-1 2.0:Iw 2.3:Id", 2.6)
+ok &= check("claude: dark screen face down, then done -> the screen wakes", st["display"] == "1" or st["screen"] == "cbanner", st)
+
 # the maze: the physics on its own (perfect mazes, a steered ball gets out, nothing shakes it through a wall), then the app
 r = subprocess.run([os.path.join(os.path.dirname(sim), "maze_test")], capture_output=True, text=True)
 ok &= check("maze: perfect mazes, a steered ball gets out, never through a wall (maze_test)", r.returncode == 0, r.stderr.strip())

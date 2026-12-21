@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "claude.h"
 #include "doodle.h"
 #include "phone.h"
 #include "pip.h"
@@ -100,6 +101,8 @@ int shell_menu_style(void) { return sh.style; }
 const char *shell_where(void)
 {
     const char *over = phone_where(); /* a call, the pairing or a banner on top */
+    if (over && strcmp(over, "banner")) return over;
+    if (claude_where()) return claude_where();
     if (over) return over;
     lv_obj_t *a = lv_screen_active();
     return a == sh.pip_scr ? "pip" : a == sh.menu_scr ? "menu" : sh.open >= 0 ? apps[sh.open].id : "?";
@@ -683,7 +686,10 @@ void shell_button(int id)
     bool dark = !pip_display_on();
     pip_seen();
     if (dark) return; /* the press that wakes the screen does nothing else */
-    if (phone_button(id)) return; /* a call, the pairing or a banner answers first */
+    const char *ph_over = phone_where();
+    if (ph_over && strcmp(ph_over, "banner") && phone_button(id)) return; /* the pairing or a call answers first */
+    if (claude_button(id)) return;                                        /* then Claude's request or banner */
+    if (phone_button(id)) return;                                         /* then the iPhone's banner */
     lv_obj_t *now = lv_screen_active();
     if (now == sh.pip_scr) {
         if (id == PIP_BTN_PWR) show_menu(LV_SCREEN_LOAD_ANIM_FADE_IN);
@@ -725,7 +731,7 @@ void shell_imu(float ax, float ay, float az, float dt)
 {
     bool awake = sh.open >= 0 && apps[sh.open].awake;
     pip_hold_awake(awake || sh.updating);
-    if (!pip_display_on() && lv_screen_active() != sh.pip_scr && !awake && !phone_where()) shell_home(); /* asleep: back to his face */
+    if (!pip_display_on() && lv_screen_active() != sh.pip_scr && !awake && !phone_where() && !claude_where()) shell_home(); /* asleep: back to his face */
     pip_shake_ok(sh.open < 0 || !apps[sh.open].imu); /* shaking a die is not shaking him */
     pip_imu(ax, ay, az, dt);
     if (sh.open >= 0 && apps[sh.open].imu) apps[sh.open].imu(ax, ay, az, dt);

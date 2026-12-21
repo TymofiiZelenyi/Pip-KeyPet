@@ -18,4 +18,5 @@ int settings_brightness(void);
 void debug_line(char *line);              /* a command line from the BLE debug link (queued for the debug task) */
 bool ble_debug_on(void);
 void ble_debug_send(const char *s, int n); /* to the BLE debug page */
+void ble_claude_inject(int which, const char *line); /* debug: 0 a Hardware Buddy JSON line, 1 a bridge line */
  /* the USB debug link: status out, commands in (tools/pipdebug.py) */
