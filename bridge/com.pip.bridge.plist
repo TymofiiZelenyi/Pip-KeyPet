@@ -1,19 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Template: __BRIDGE__ = absolute path of this bridge folder, __HOME__ = your home folder.
-     README step 6 fills them with sed and copies the result to ~/Library/LaunchAgents. -->
+<!-- Template: autostart.sh puts in __APP__ (PipBridge.app) and __HOME__ and installs it to ~/Library/LaunchAgents. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>com.pip.bridge</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__BRIDGE__/.venv/bin/python</string>
-    <string>-m</string>
-    <string>pipbridge</string>
+    <string>__APP__/Contents/MacOS/PipBridge</string>
   </array>
-  <key>WorkingDirectory</key>
-  <string>__BRIDGE__</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PYTHONUNBUFFERED</key>

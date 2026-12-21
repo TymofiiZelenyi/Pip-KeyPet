@@ -51,16 +51,15 @@ curl просто ничего не возвращает.
    Установщик трогает только свою запись в `~/.claude/settings.json` (блок из `hooks.json`); повторный запуск
    ничего не меняет. Перезапустите сессии Claude Code (или откройте `/hooks`), чтобы хук подхватился.
 
-6. **Автозапуск (LaunchAgent).**
+6. **Автозапуск.** Остановите мост из шага 4 (Ctrl+C) и выполните в Терминале:
    ```sh
-   sed "s|__BRIDGE__|$PWD|g; s|__HOME__|$HOME|g" com.pip.bridge.plist > ~/Library/LaunchAgents/com.pip.bridge.plist
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pip.bridge.plist
-   tail -f ~/Library/Logs/pip-bridge.log
+   ./autostart.sh install
    ```
-   Остановить: `launchctl bootout gui/$(id -u)/com.pip.bridge`.
-   Внимание: для процесса из launchd macOS решает про Bluetooth сам; если в логе сразу обрыв без ошибок
-   (процесс убит системой) — запускайте мост из Терминала (шаг 4), например через «Объекты входа»
-   с `.command`-файлом.
+   Скрипт соберёт `~/Applications/PipBridge.app` (нужен clang из Command Line Tools), поставит LaunchAgent и
+   дождётся Пипа. macOS спросит доступ PipBridge к Bluetooth — разрешить. Обёртка нужна потому, что процессу из
+   launchd без описания Bluetooth в Info.plist macOS доступ не даёт.
+   Проверить: `./autostart.sh status`, убрать: `./autostart.sh uninstall`, лог: `~/Library/Logs/pip-bridge.log`.
+   Если папка `bridge/` переехала — повторить `install`.
 
 7. **Проверка.** В Claude Code попросите выполнить команду, требующую разрешения: на Pip появится проект,
    инструмент и кратко что именно (команда, имя файла, домен). Кнопка — и Claude Code продолжает без вопроса
